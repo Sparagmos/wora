@@ -26,6 +26,8 @@ import {
   getAlbumsWithDuration,
   getAllArtists,
   getAllSongs,
+  getAlbumsByFolders,
+  getAlbumsWithoutCover,
   getArtistWithAlbums,
   getLastFmSettings,
   getLibraryStats,
@@ -49,9 +51,15 @@ import { initDatabase } from "./helpers/db/createDB";
 import { scanLibrary, setIgnoredPaths, type ScanProgress } from "./helpers/db/scanner";
 import { initializeLastFmHandlers } from "./helpers/lastfm-service";
 import { initializeDiscordRpc, setDiscordEnabled } from "./helpers/discord-rpc";
+import { unifyArtistNames } from "./helpers/artist-names";
+import { fillMissingCovers, readArtworkSettings, writeArtworkSettings } from "./helpers/cover-art";
 import {
   applyImport,
+  isInside,
   findSourceRoot,
+  importHistory,
+  keptTracks,
+  trashLeftovers,
   lastImport,
   previewTarget,
   scanDownloads,
@@ -145,6 +153,16 @@ const runScan = async (musicFolder: string, force = false) => {
   });
   invalidateCache();
   send("library-updated", result);
+  // Merge artists whose names are spelled differently in the tags. This may
+  // ask MusicBrainz, so it runs after the library is already usable.
+  unifyArtistNames((msg) => logger.info(msg))
+    .then((r) => {
+      if (r.merged.length) {
+        invalidateCache();
+        send("library-updated", result);
+      }
+    })
+    .catch((err) => logger.error("Merging artist names failed:", err));
   return result;
 };
 
@@ -220,6 +238,9 @@ const registerWoraProtocol = () => {
       "Content-Type": MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream",
       "Accept-Ranges": "bytes",
       "Cache-Control": "no-cache",
+      // Audio elements load with crossOrigin="anonymous" so the equalizer
+      // (Web Audio) may read their samples; app:// and dev origins differ.
+      "Access-Control-Allow-Origin": "*",
     };
 
     const range = request.headers.get("range");
@@ -558,7 +579,10 @@ ipcMain.handle("importer:scan", async () => {
   const { musicFolder, sourceRoot } = await importContext();
   const result = await scanDownloads(sourceRoot);
   const albums = await Promise.all(
-    result.albums.map(async (a) => ({ ...a, target: await previewTarget(musicFolder, a) })),
+    result.albums.map(async (a) => ({
+      ...a,
+      target: await previewTarget(musicFolder, { ...a, tracks: keptTracks(a) }),
+    })),
   );
 
   // Two downloads of the same album (e.g. from different peers) would write
@@ -586,6 +610,37 @@ ipcMain.handle("importer:scan", async () => {
   return { ...result, musicFolder, albums, lastImport: lastImport() };
 });
 
+ipcMain.handle("importer:history", async (_, limit?: number) => {
+  const { musicFolder, sourceRoot } = await importContext();
+  const items = importHistory(Math.min(Math.max(limit || 10, 1), 100));
+  const albums = getAlbumsByFolders(items.map((i) => i.folder));
+  const byFolder = new Map(albums.map((a) => [a.dir.replace(/\/$/, ""), a]));
+  return items.map((i) => {
+    const lib = i.folder ? byFolder.get(i.folder) : undefined;
+    return {
+      ...i,
+      albumId: lib?.id ?? null,
+      cover: lib?.cover ?? null,
+      folderRel: i.folder && musicFolder ? path.relative(musicFolder, i.folder) : i.folder,
+      sourcesRel: (i.sources || []).map(
+        (s) => (sourceRoot ? path.relative(sourceRoot, s) : s) || "top of downloads folder",
+      ),
+    };
+  });
+});
+
+// Reveal an imported album folder in Finder / Explorer (library paths only).
+ipcMain.handle("importer:reveal", async (_, folder: string) => {
+  const { musicFolder } = await importContext();
+  if (!musicFolder || !folder) return false;
+  const resolved = path.resolve(folder);
+  if (!resolved.startsWith(path.resolve(musicFolder) + path.sep) || !fs.existsSync(resolved)) {
+    return false;
+  }
+  shell.showItemInFolder(resolved);
+  return true;
+});
+
 ipcMain.handle("importer:preview", async (_, album) => {
   const { musicFolder } = await importContext();
   return previewTarget(musicFolder, album);
@@ -596,7 +651,21 @@ ipcMain.handle("importer:apply", async (_, albums: ApplyAlbum[]) => {
   if (!musicFolder || !sourceRoot) throw new Error("No downloads folder found");
   const result = await applyImport(musicFolder, sourceRoot, albums || []);
   if (result.moved) {
-    runScan(musicFolder).catch((err) => logger.error("Rescan after import failed:", err));
+    (async () => {
+      // Albums that arrived without any art: look them up before rescanning,
+      // so the cover is there when the album first shows up.
+      if (readArtworkSettings().onlineLookup) {
+        const looked = await fillMissingCovers(
+          result.albums.map((a) => ({ ...a, folder: path.join(musicFolder, a.folder) })),
+        );
+        for (const r of looked) {
+          if (r.status === "saved") logger.info(`Downloaded cover art for ${r.artist} - ${r.album}`);
+          if (r.status === "not-found") logger.info(`No cover art found online for ${r.artist} - ${r.album}`);
+          if (r.status === "error") logger.warn(`Cover art lookup failed for ${r.artist} - ${r.album}: ${r.error}`);
+        }
+      }
+      await runScan(musicFolder);
+    })().catch((err) => logger.error("Rescan after import failed:", err));
   }
   logger.info(`Imported ${result.moved} files into ${result.albums.length} album folder(s)`);
   return result;
@@ -609,6 +678,53 @@ ipcMain.handle("importer:undo", async () => {
     runScan(musicFolder).catch((err) => logger.error("Rescan after undo failed:", err));
   }
   return { ...result, lastImport: lastImport() };
+});
+
+ipcMain.handle("importer:cleanLeftovers", async (_, folders: string[]) => {
+  const { sourceRoot } = await importContext();
+  if (!sourceRoot) return 0;
+  return trashLeftovers(sourceRoot, Array.isArray(folders) ? folders : []);
+});
+
+/* Album art ------------------------------------------------------------- */
+
+ipcMain.handle("artwork:getSettings", () => readArtworkSettings());
+
+ipcMain.handle("artwork:setSettings", (_, next: { onlineLookup?: boolean }) => {
+  const s = { ...readArtworkSettings(), onlineLookup: next?.onlineLookup !== false };
+  writeArtworkSettings(s);
+  return s;
+});
+
+let coverSearch: Promise<unknown> | null = null;
+
+/** Look up art online for every album in the library that has none. */
+ipcMain.handle("artwork:findMissing", async () => {
+  if (coverSearch) return { busy: true };
+  const s = await getSettings();
+  const musicFolder = s?.musicFolder;
+  if (!musicFolder) return { busy: false, results: [] };
+  const run = (async () => {
+    // Pick up images already sitting in album folders first.
+    await runScan(musicFolder);
+    const missing = getAlbumsWithoutCover().filter((a) => a.folder && isInside(a.folder, musicFolder));
+    // One lookup per folder (multi-disc albums share theirs via the parent).
+    const albumFolder = (f: string) => (/^(cd|disc|disk)\s*\d+/i.test(path.basename(f)) ? path.dirname(f) : f);
+    const byFolder = new Map(
+      missing.map((a) => [albumFolder(a.folder!), { artist: a.artist, album: a.name, folder: albumFolder(a.folder!) }]),
+    );
+    const results = await fillMissingCovers([...byFolder.values()], (done, total) =>
+      send("artwork-progress", { done, total }),
+    );
+    if (results.some((r) => r.status === "saved")) await runScan(musicFolder);
+    return results;
+  })();
+  coverSearch = run;
+  try {
+    return { busy: false, results: await run };
+  } finally {
+    coverSearch = null;
+  }
 });
 
 ipcMain.handle("importer:chooseSource", async (_, reset?: boolean) => {

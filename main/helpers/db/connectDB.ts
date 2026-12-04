@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { BetterSQLite3Database, drizzle } from "drizzle-orm/better-sqlite3";
 import fs from "fs";
 import path from "path";
@@ -407,7 +407,9 @@ export const getAllArtists = async () => {
          )
          SELECT n.name AS name,
                 (SELECT COUNT(*) FROM albums a WHERE a.artist = n.name) AS albumCount,
-                (SELECT COUNT(*) FROM songs s WHERE s.artist = n.name) AS songCount,
+                (SELECT COUNT(*) FROM songs s
+                  WHERE s.artist = n.name
+                     OR s.albumId IN (SELECT a.id FROM albums a WHERE a.artist = n.name)) AS songCount,
                 COALESCE(
                   (SELECT MAX(a.cover) FROM albums a WHERE a.artist = n.name),
                   (SELECT MAX(a.cover) FROM songs s JOIN albums a ON a.id = s.albumId WHERE s.artist = n.name)
@@ -559,9 +561,32 @@ export const getSongsByIds = async (ids: number[]) => {
   return rows;
 };
 
+/** Library albums whose tracks live in any of the given folders. */
+export const getAlbumsByFolders = (folders: string[]) => {
+  const unique = [...new Set(folders.filter(Boolean))];
+  if (!unique.length) return [] as { id: number; cover: string | null; dir: string }[];
+  const placeholders = unique.map(() => "?").join(",");
+  return sqlite
+    .prepare(
+      `SELECT a.id AS id, a.cover AS cover, rtrim(s.filePath, replace(s.filePath, '/', '')) AS dir
+       FROM songs s JOIN albums a ON a.id = s.albumId
+       WHERE rtrim(rtrim(s.filePath, replace(s.filePath, '/', '')), '/') IN (${placeholders})
+       GROUP BY a.id, dir`,
+    )
+    .all(...unique) as { id: number; cover: string | null; dir: string }[];
+};
+
 export const getSongByPath = async (filePath: string) => {
   return await db.query.songs.findFirst({
     where: eq(songs.filePath, filePath),
     with: { album: true },
   });
 };
+
+/** Albums with no cover art that we know the folder of. */
+export const getAlbumsWithoutCover = () =>
+  db
+    .select({ id: albums.id, name: albums.name, artist: albums.artist, folder: albums.folder })
+    .from(albums)
+    .where(and(isNull(albums.cover), isNotNull(albums.folder)))
+    .all();

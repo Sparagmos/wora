@@ -3,7 +3,8 @@ import path from "path";
 import crypto from "crypto";
 import { app } from "electron";
 import { parseFile, selectCover, type IAudioMetadata } from "music-metadata";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { sameArtist } from "../names";
 import { db } from "./connectDB";
 import { albums, playlistSongs, songs } from "./schema";
 
@@ -279,6 +280,12 @@ class AlbumResolver {
     if (explicitArtist) {
       const key = `a:${lname}|${explicitArtist.toLowerCase()}`;
       album = this.cache.get(key) || (await this.findBy(name, "artist", explicitArtist));
+      if (!album) {
+        // The album's artist may have been renamed to a canonical spelling
+        // ("Iver, Bon" -> "Bon Iver"); the folder still identifies it.
+        const inFolder = await this.findBy(name, "folder", folder);
+        if (inFolder?.artist && sameArtist(inFolder.artist, explicitArtist)) album = inFolder;
+      }
       if (album) this.remember(album, key);
     } else {
       // No ALBUMARTIST tag: tracks of one album usually share a folder, even
@@ -288,7 +295,8 @@ class AlbumResolver {
 
       if (
         album &&
-        album.artist?.toLowerCase() !== trackArtist.toLowerCase() &&
+        album.artist &&
+        !sameArtist(album.artist, trackArtist) &&
         album.artist !== VARIOUS
       ) {
         await db.update(albums).set({ artist: VARIOUS }).where(eq(albums.id, album.id));
@@ -319,7 +327,8 @@ class AlbumResolver {
       const patch: Partial<AlbumRow> = {};
       if (year && (this.force ? album.year !== year : !album.year)) patch.year = year;
       if (artPath && (this.force ? album.cover !== artPath : !album.cover)) patch.cover = artPath;
-      if (!album.folder) patch.folder = folder;
+      // Also follow albums whose folder was moved or renamed.
+      if (album.folder !== folder && (!album.folder || !fs.existsSync(album.folder))) patch.folder = folder;
       if (Object.keys(patch).length) {
         await db.update(albums).set(patch).where(eq(albums.id, album.id));
         album = { ...album, ...patch };
@@ -439,6 +448,23 @@ export function isScanning() {
   return currentScan !== null;
 }
 
+async function fillCoversFromFolders(imagesByDir: Map<string, string[]>) {
+  const missing = await db
+    .select({ id: albums.id, folder: albums.folder })
+    .from(albums)
+    .where(and(isNull(albums.cover), isNotNull(albums.folder)));
+  for (const a of missing) {
+    const img = pickFolderImage(a.folder!, imagesByDir);
+    if (!img) continue;
+    try {
+      const cover = await saveFolderArt(img);
+      await db.update(albums).set({ cover }).where(eq(albums.id, a.id));
+    } catch (err) {
+      console.error(`Error saving folder art ${img}:`, err);
+    }
+  }
+}
+
 /**
  * Scan `musicFolder` and bring the database in sync with it. Only one scan
  * runs at a time; concurrent callers share the in-flight scan.
@@ -515,6 +541,11 @@ async function doScan(musicFolder: string, { force = false, onProgress }: ScanOp
       emit();
     }
   });
+
+  // Albums still without a cover: pick up images added to their folder since
+  // the tracks were read (a dropped-in cover.jpg doesn't change the audio
+  // files, so the incremental scan above wouldn't notice it).
+  await fillCoversFromFolders(imagesByDir);
 
   progress.phase = "cleaning";
   emit();
