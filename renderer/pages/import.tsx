@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import Spinner from "@/components/ui/spinner";
+import { CoverPicker, type PickedCover } from "@/components/main/cover-picker";
 import {
   Dialog,
   DialogContent,
@@ -120,7 +121,13 @@ const timeAgo = (iso: string) => {
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: d.getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
 };
 
-type Row = ImportAlbum & { include: boolean; expanded: boolean; previewing: boolean };
+type Row = ImportAlbum & {
+  include: boolean;
+  expanded: boolean;
+  previewing: boolean;
+  /** The user's cover pick, if any, with its preview and a description. */
+  coverPick: PickedCover | null;
+};
 
 const notify = (success: boolean, message: string) =>
   toast(
@@ -175,6 +182,7 @@ export default function ImportPage() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [applying, setApplying] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [coverFor, setCoverFor] = useState<string | null>(null); // row id with the cover picker open
   const previewTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const rowsRef = useRef<Row[]>([]);
   rowsRef.current = rows;
@@ -195,6 +203,7 @@ export default function ImportPage() {
           include: !a.needsReview && !isIncomplete(a) && a.target.conflicts === 0,
           expanded: a.needsReview,
           previewing: false,
+          coverPick: null,
         })),
       );
     } catch (err: any) {
@@ -272,7 +281,7 @@ export default function ImportPage() {
     try {
       const result = await window.ipc.invoke(
         "importer:apply",
-        selected.map(({ id, artist, album, year, tracks, images, duplicates }) => ({
+        selected.map(({ id, artist, album, year, tracks, images, duplicates, coverPick }) => ({
           id,
           artist: artist.trim(),
           album: album.trim(),
@@ -280,6 +289,7 @@ export default function ImportPage() {
           tracks,
           images,
           duplicates: duplicates.map(({ options, keep }) => ({ options, keep })),
+          coverChoice: coverPick?.choice ?? { kind: "auto" },
         })),
       );
       setConfirmOpen(false);
@@ -412,10 +422,22 @@ export default function ImportPage() {
                 }`}
               >
                 <div className="flex items-start gap-5">
-                  <div className="relative h-24 w-24 shrink-0 overflow-hidden rounded-lg bg-black/5 shadow-lg dark:bg-white/10">
+                  <button
+                    type="button"
+                    onClick={() => setCoverFor(r.id)}
+                    title="Change cover"
+                    className="group relative h-24 w-24 shrink-0 overflow-hidden rounded-lg bg-black/5 shadow-lg dark:bg-white/10"
+                  >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={r.cover || "/coverArt.png"} alt="" className="h-full w-full object-cover" />
-                  </div>
+                    <img
+                      src={(r.coverPick ? r.coverPick.preview : r.cover) || "/coverArt.png"}
+                      alt=""
+                      className={`h-full w-full object-cover ${r.coverPick?.choice.kind === "none" ? "opacity-30" : ""}`}
+                    />
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/60 text-[11px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
+                      Change cover
+                    </span>
+                  </button>
 
                   <div className="flex min-w-0 flex-1 flex-col gap-3">
                     <div className="grid grid-cols-[1fr_1fr_5rem] gap-2">
@@ -470,7 +492,19 @@ export default function ImportPage() {
                       {!missingInfo && r.target.albumExists && (
                         <span className="shrink-0 rounded-md bg-black/5 px-1.5 py-0.5 dark:bg-white/10">adds to existing album</span>
                       )}
-                      {r.coverSource === "loose" && (
+                      {r.coverPick && (
+                        <span
+                          className="truncate rounded-md bg-black/5 px-1.5 py-0.5 dark:bg-white/10"
+                          title={r.coverPick.label}
+                        >
+                          {r.coverPick.choice.kind === "none"
+                            ? "no cover"
+                            : r.coverPick.choice.kind === "file"
+                              ? "your cover"
+                              : "cover from Cover Art Archive"}
+                        </span>
+                      )}
+                      {!r.coverPick && r.coverSource === "loose" && (
                         <span
                           className="shrink-0 rounded-md bg-black/5 px-1.5 py-0.5 dark:bg-white/10"
                           title="This image was loose at the top of the downloads folder. It will be moved into the album folder."
@@ -478,7 +512,7 @@ export default function ImportPage() {
                           cover from downloads folder
                         </span>
                       )}
-                      {r.coverSource === "online" && (
+                      {!r.coverPick && r.coverSource === "online" && (
                         <span
                           className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300"
                           title="No cover image or embedded art. If online lookup is on (Settings), Wora fetches it from Cover Art Archive after importing."
@@ -694,6 +728,21 @@ export default function ImportPage() {
           </div>
         </DialogContent>
       </Dialog>
+
+      {(() => {
+        const r = rows.find((x) => x.id === coverFor);
+        return (
+          <CoverPicker
+            open={!!r}
+            onOpenChange={(open) => !open && setCoverFor(null)}
+            artist={r?.artist || ""}
+            album={r?.album || ""}
+            allowNone
+            allowAuto={!!r?.coverPick}
+            onPick={(picked) => r && update(r.id, { coverPick: picked.choice.kind === "auto" ? null : picked })}
+          />
+        );
+      })()}
     </div>
   );
 }

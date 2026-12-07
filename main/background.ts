@@ -9,6 +9,7 @@ import {
   app,
   dialog,
   ipcMain,
+  nativeImage,
   protocol,
   shell,
 } from "electron";
@@ -28,6 +29,8 @@ import {
   getAllSongs,
   getAlbumsByFolders,
   getAlbumsWithoutCover,
+  getAlbumFolder,
+  setAlbumCover,
   getArtistWithAlbums,
   getLastFmSettings,
   getLibraryStats,
@@ -52,7 +55,17 @@ import { scanLibrary, setIgnoredPaths, type ScanProgress } from "./helpers/db/sc
 import { initializeLastFmHandlers } from "./helpers/lastfm-service";
 import { initializeDiscordRpc, setDiscordEnabled } from "./helpers/discord-rpc";
 import { unifyArtistNames } from "./helpers/artist-names";
-import { fillMissingCovers, readArtworkSettings, writeArtworkSettings } from "./helpers/cover-art";
+import {
+  fillMissingCovers,
+  readArtworkSettings,
+  rememberPickedFile,
+  resolveCoverChoice,
+  saveAlbumCover,
+  searchCoverCandidates,
+  writeArtworkSettings,
+  type CoverChoice,
+} from "./helpers/cover-art";
+import { saveFolderArt } from "./helpers/db/scanner";
 import {
   applyImport,
   isInside,
@@ -654,9 +667,17 @@ ipcMain.handle("importer:apply", async (_, albums: ApplyAlbum[]) => {
     (async () => {
       // Albums that arrived without any art: look them up before rescanning,
       // so the cover is there when the album first shows up.
+      // Albums where the user picked a cover (or chose none) are left alone.
+      const decided = new Set(
+        (albums || [])
+          .filter((a) => a.coverChoice && a.coverChoice.kind !== "auto")
+          .map((a) => `${a.artist.trim()}\u0000${a.album.trim()}`),
+      );
       if (readArtworkSettings().onlineLookup) {
         const looked = await fillMissingCovers(
-          result.albums.map((a) => ({ ...a, folder: path.join(musicFolder, a.folder) })),
+          result.albums
+            .filter((a) => !decided.has(`${a.artist}\u0000${a.album}`))
+            .map((a) => ({ ...a, folder: path.join(musicFolder, a.folder) })),
         );
         for (const r of looked) {
           if (r.status === "saved") logger.info(`Downloaded cover art for ${r.artist} - ${r.album}`);
@@ -694,6 +715,56 @@ ipcMain.handle("artwork:setSettings", (_, next: { onlineLookup?: boolean }) => {
   const s = { ...readArtworkSettings(), onlineLookup: next?.onlineLookup !== false };
   writeArtworkSettings(s);
   return s;
+});
+
+/** Cover Art Archive images that might be this album, for the user to pick. */
+ipcMain.handle("artwork:search", async (_, artist: string, album: string) => {
+  try {
+    return { candidates: await searchCoverCandidates(String(artist || ""), String(album || "")) };
+  } catch (err: any) {
+    return { candidates: [], error: err?.message || String(err) };
+  }
+});
+
+/** Let the user pick an image file; returns a token for it and a preview. */
+ipcMain.handle("artwork:chooseFile", async () => {
+  const res = await dialog.showOpenDialog({
+    title: "Choose album cover",
+    properties: ["openFile"],
+    filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "webp", "gif", "bmp"] }],
+  });
+  const file = res.filePaths[0];
+  if (res.canceled || !file) return null;
+  const image = nativeImage.createFromPath(file);
+  if (image.isEmpty()) return { error: "That file isn't an image Wora can read." };
+  const { width, height } = image.getSize();
+  return {
+    token: rememberPickedFile(file),
+    name: path.basename(file),
+    width,
+    height,
+    preview: image.resize({ width: Math.min(500, width) }).toDataURL(),
+  };
+});
+
+/** Replace an album's cover with a picked file or a Cover Art Archive image. */
+ipcMain.handle("artwork:setAlbumCover", async (_, albumId: number, choice: CoverChoice) => {
+  const album = getAlbumFolder(Number(albumId));
+  const s = await getSettings();
+  if (!album?.folder || !s?.musicFolder || !isInside(album.folder, s.musicFolder)) {
+    throw new Error("This album's folder isn't in the library");
+  }
+  const image = await resolveCoverChoice(choice);
+  if (!image) throw new Error("No cover chosen");
+  // Multi-disc albums keep their cover next to the CD1/CD2 folders.
+  const folder = /^(cd|disc|disk)\s*\d+/i.test(path.basename(album.folder)) ? path.dirname(album.folder) : album.folder;
+  const file = await saveAlbumCover(folder, image);
+  const cover = await saveFolderArt(file);
+  setAlbumCover(album.id, cover);
+  logger.info(`Set cover for album ${album.id} from ${choice.kind}: ${file}`);
+  invalidateCache();
+  send("library-updated", null);
+  return { cover };
 });
 
 let coverSearch: Promise<unknown> | null = null;

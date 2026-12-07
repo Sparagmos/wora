@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { app, shell } from "electron";
+import { resolveCoverChoice, saveAlbumCover, type CoverChoice } from "./cover-art";
 import os from "os";
 import { parseFile } from "music-metadata";
 import { AUDIO_EXTENSIONS } from "./db/scanner";
@@ -83,6 +84,8 @@ export type ImportAlbum = {
   cover: string | null; // URL for preview (wora:// path or data URL)
   /** Where the cover will come from, for the preview. */
   coverSource: "folder" | "loose" | "embedded" | "online" | null;
+  /** When this album's loose files (top of the downloads folder) arrived. */
+  looseWindow: [number, number] | null;
 };
 
 /** Tracks that will actually be imported, given each duplicate group's pick. */
@@ -296,7 +299,7 @@ export const findSourceRoot = async (musicFolder: string, override?: string | nu
   return hit ? path.join(musicFolder, hit.name) : null;
 };
 
-type RawFile = { path: string; dir: string; size: number };
+type RawFile = { path: string; dir: string; size: number; mtime: number };
 
 // Partial files some clients leave next to finished ones.
 const isPartialFile = (name: string) =>
@@ -327,7 +330,7 @@ const walkSource = async (root: string, skipped: string[]) => {
         const ext = path.extname(e.name).toLowerCase();
         if (AUDIO_EXTENSIONS.has(ext)) {
           const st = await fs.promises.stat(full);
-          files.push({ path: full, dir, size: st.size });
+          files.push({ path: full, dir, size: st.size, mtime: st.mtimeMs });
         } else if (IMAGE_EXTS.has(ext)) {
           const list = imagesByDir.get(dir) || [];
           list.push(full);
@@ -641,25 +644,30 @@ const buildAlbum = (
     images,
     cover,
     coverSource,
+    looseWindow: (() => {
+      const times = list.filter((p) => p.dir === sourceRoot).map((p) => p.mtime);
+      return times.length ? [Math.min(...times), Math.max(...times)] : null;
+    })(),
   };
 };
 
 /**
  * Nicotine+ saves single-folder downloads' files loose at the top of the
- * downloads folder, cover.jpg included. With several loose albums there the
- * image can't simply be assumed to belong to any of them, so give it to an
- * album only when that's unambiguous:
+ * downloads folder, cover.jpg included. An image there goes to an album only
+ * when it clearly belongs to it:
  *   - its file name contains the album's name (e.g. "Sunbather.jpg"), or
- *   - it's named like a cover (cover/folder/front) and exactly one loose
- *     album has no art of its own.
+ *   - it was downloaded alongside exactly one loose album: its modified time
+ *     falls within that album's tracks' download times (give or take a few
+ *     minutes). A cover left over from an earlier download is days older
+ *     than the new album's tracks, so it isn't mistaken for theirs.
  */
-const assignLooseImages = (albums: ImportAlbum[], sourceRoot: string, looseImages: string[]) => {
+const LOOSE_SLACK_MS = 10 * 60 * 1000;
+
+const assignLooseImages = async (albums: ImportAlbum[], sourceRoot: string, looseImages: string[]) => {
   const loose = albums.filter((a) => a.sourceFolders.includes(sourceRoot));
   if (!loose.length || !looseImages.length) return;
-  const claimed = new Set<string>();
 
   const give = (a: ImportAlbum, img: string) => {
-    claimed.add(img);
     a.images = [...a.images, img];
     if (a.coverSource !== "folder") {
       a.cover = `wora://${encodeURIComponent(img)}`;
@@ -669,13 +677,22 @@ const assignLooseImages = (albums: ImportAlbum[], sourceRoot: string, looseImage
 
   for (const img of looseImages) {
     const name = normalizeName(path.parse(img).name);
-    const hits = loose.filter((a) => a.album && name.includes(normalizeName(a.album)));
-    if (hits.length === 1) give(hits[0], img);
+    const byName = loose.filter((a) => a.album && name.includes(normalizeName(a.album)));
+    if (byName.length === 1) {
+      give(byName[0], img);
+      continue;
+    }
+    let mtime: number;
+    try {
+      mtime = (await fs.promises.stat(img)).mtimeMs;
+    } catch {
+      continue;
+    }
+    const byTime = loose.filter(
+      (a) => a.looseWindow && mtime >= a.looseWindow[0] - LOOSE_SLACK_MS && mtime <= a.looseWindow[1] + LOOSE_SLACK_MS,
+    );
+    if (byTime.length === 1) give(byTime[0], img);
   }
-
-  const coverNamed = looseImages.filter((img) => !claimed.has(img) && COVER_NAMES.some((re) => re.test(path.parse(img).name)));
-  const needArt = loose.filter((a) => !a.coverSource);
-  if (coverNamed.length === 1 && needArt.length === 1) give(needArt[0], coverNamed[0]);
 };
 
 /** Top-most folders under the downloads root that hold only leftovers. */
@@ -810,7 +827,7 @@ export const scanDownloads = async (sourceRoot: string | null): Promise<ScanResu
   }
 
   const albums = clusters.map((c) => c.album);
-  assignLooseImages(albums, sourceRoot, imagesByDir.get(sourceRoot) || []);
+  await assignLooseImages(albums, sourceRoot, imagesByDir.get(sourceRoot) || []);
   for (const a of albums) if (!a.coverSource) a.coverSource = "online";
   albums.sort((a, b) => a.artist.localeCompare(b.artist) || a.album.localeCompare(b.album));
   return { sourceRoot, albums, skipped, leftovers: await findLeftoverFolders(sourceRoot, skipped) };
@@ -924,6 +941,8 @@ type HistoryEntry = {
   albums: HistoryAlbum[];
   moves: Move[];
   createdDirs: string[];
+  /** Files written by the import itself, such as a chosen cover image. */
+  createdFiles?: string[];
   removedDirs: string[];
   /** Lower-quality duplicates and leftover download folders sent to the Trash. */
   trashed?: string[];
@@ -997,6 +1016,8 @@ const pruneEmptyDirs = async (dir: string, stopAt: string, removed: string[]) =>
 
 export type ApplyAlbum = Pick<ImportAlbum, "id" | "artist" | "album" | "year" | "tracks" | "images"> & {
   duplicates?: Pick<DuplicateGroup, "options" | "keep">[];
+  /** The user's cover pick; "auto" (default) uses the downloaded/embedded art. */
+  coverChoice?: CoverChoice;
 };
 
 // Files a finished download folder may still hold once its audio is gone.
@@ -1093,8 +1114,23 @@ export const applyImport = async (
       }
     }
 
-    // Bring the cover image along as cover.<ext> if the album has none yet.
-    const cover = pickCoverImage(a.images || []);
+    // A cover the user picked (their own file or a Cover Art Archive image).
+    const choice = a.coverChoice;
+    if (choice && (choice.kind === "file" || choice.kind === "musicbrainz") && filesMovedSoFar(entry, movesBefore)) {
+      try {
+        const image = await resolveCoverChoice(choice);
+        if (image) {
+          const to = await saveAlbumCover(albumPath, image);
+          entry.createdFiles = [...(entry.createdFiles || []), to];
+        }
+      } catch (err: any) {
+        skipped.push({ source: a.album, reason: `Couldn't save the chosen cover: ${err?.message || err}` });
+      }
+    }
+
+    // Otherwise bring the downloaded cover image along as cover.<ext> if the
+    // album has none yet.
+    const cover = choice && choice.kind !== "auto" ? null : pickCoverImage(a.images || []);
     if (cover && isInside(cover, sourceRoot) && fs.existsSync(cover)) {
       const hasCover = (await fs.promises.readdir(albumPath)).some(
         (n) => IMAGE_EXTS.has(path.extname(n).toLowerCase()) && /^(cover|folder|front)$/i.test(path.parse(n).name),
@@ -1237,6 +1273,8 @@ export const importHistory = (limit = 10): HistoryItem[] => {
   return items.slice(0, limit);
 };
 
+const filesMovedSoFar = (entry: HistoryEntry, movesBefore: number) => entry.moves.length > movesBefore;
+
 /** Move the files of the most recent import back to where they came from. */
 export const undoLastImport = async () => {
   const history = readHistory();
@@ -1255,6 +1293,15 @@ export const undoLastImport = async () => {
       restored++;
     } catch (err: any) {
       failed.push(`${m.to}: ${err?.message}`);
+    }
+  }
+
+  // Files the import wrote (a chosen cover) go to the Trash.
+  for (const f of entry.createdFiles || []) {
+    try {
+      if (fs.existsSync(f)) await shell.trashItem(f);
+    } catch {
+      // leave it
     }
   }
 

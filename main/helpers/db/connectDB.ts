@@ -590,3 +590,9 @@ export const getAlbumsWithoutCover = () =>
     .from(albums)
     .where(and(isNull(albums.cover), isNotNull(albums.folder)))
     .all();
+
+export const getAlbumFolder = (id: number) =>
+  db.select({ id: albums.id, folder: albums.folder }).from(albums).where(eq(albums.id, id)).get();
+
+export const setAlbumCover = (id: number, cover: string) =>
+  db.update(albums).set({ cover }).where(eq(albums.id, id)).run();

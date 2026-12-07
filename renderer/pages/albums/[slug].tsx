@@ -7,7 +7,10 @@ import {
   IconPlayerPlay,
   IconArrowsShuffle2,
   IconClock,
+  IconPhoto,
 } from "@tabler/icons-react";
+import { toast } from "sonner";
+import { CoverPicker, type PickedCover } from "@/components/main/cover-picker";
 import { usePlayer } from "@/context/playerContext";
 import Songs from "@/components/ui/songs";
 import Link from "next/link";
@@ -27,6 +30,8 @@ export default function Album() {
   const router = useRouter();
   const [album, setAlbum] = useState<Album | null>(null);
   const { setQueueAndPlay } = usePlayer();
+  const [pickingCover, setPickingCover] = useState(false);
+  const [savingCover, setSavingCover] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Disable scroll restoration on mount and route change
@@ -49,15 +54,29 @@ export default function Album() {
     };
   }, [router.asPath]);
 
-  useEffect(() => {
+  const loadAlbum = React.useCallback(() => {
     if (!router.query.slug) return;
-
     window.ipc
       .invoke("getAlbumWithSongs", router.query.slug)
       .then((response) => {
         setAlbum(response);
       });
   }, [router.query.slug]);
+
+  useEffect(() => loadAlbum(), [loadAlbum]);
+
+  const changeCover = async ({ choice }: PickedCover) => {
+    setSavingCover(true);
+    try {
+      await window.ipc.invoke("artwork:setAlbumCover", Number(router.query.slug), choice);
+      loadAlbum();
+      toast("Cover updated. The old cover image was moved to the Trash.");
+    } catch (err: any) {
+      toast(`Couldn't change the cover: ${String(err?.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, "")}`);
+    } finally {
+      setSavingCover(false);
+    }
+  };
 
   const playAlbum = () => {
     if (album) {
@@ -105,7 +124,12 @@ export default function Album() {
         />
         <div className="absolute bottom-6 left-6">
           <div className="flex items-end gap-4">
-            <div className="relative h-52 w-52 overflow-hidden rounded-xl shadow-lg transition duration-300">
+            <button
+              type="button"
+              onClick={() => album && setPickingCover(true)}
+              title="Change cover"
+              className="group relative h-52 w-52 overflow-hidden rounded-xl shadow-lg transition duration-300"
+            >
               <Image
                 alt={album ? album.name : "Album Cover"}
                 src={album ? coverUrl(album.cover) : "/coverArt.png"}
@@ -113,7 +137,10 @@ export default function Album() {
                 loading="lazy"
                 className="scale-[1.01] object-cover"
               />
-            </div>
+              <span className="absolute inset-0 flex items-center justify-center gap-1.5 bg-black/60 text-xs font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
+                <IconPhoto size={14} /> {savingCover ? "Saving…" : "Change cover"}
+              </span>
+            </button>
             <div className="flex flex-col gap-4">
               <div>
                 <h1 className="text-2xl font-medium">{album && album.name}</h1>
@@ -163,6 +190,13 @@ export default function Album() {
       </div>
       <div className="pt-2">
         <Songs library={album?.songs} disableScroll={true} showTrackNumbers />
+        <CoverPicker
+          open={pickingCover}
+          onOpenChange={setPickingCover}
+          artist={album?.artist || ""}
+          album={album?.name || ""}
+          onPick={changeCover}
+        />
       </div>
     </>
   );
