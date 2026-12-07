@@ -174,7 +174,7 @@ async function saveEmbeddedArt(data: Uint8Array, format?: string) {
   return artPath;
 }
 
-async function saveFolderArt(imagePath: string) {
+export async function saveFolderArt(imagePath: string) {
   const stats = await fs.promises.stat(imagePath);
   const hash = crypto
     .createHash("sha1")
@@ -188,16 +188,18 @@ async function saveFolderArt(imagePath: string) {
   return artPath;
 }
 
-function pickFolderImage(dir: string, imagesByDir: Map<string, string[]>) {
+function pickFolderImage(dir: string, imagesByDir: Map<string, string[]>, namedOnly = false) {
   const candidates = (d: string) => imagesByDir.get(d) || [];
 
   const choose = (d: string) => {
     const imgs = candidates(d);
     if (!imgs.length) return null;
-    for (const pattern of COVER_NAME_PRIORITY) {
+    // Named-only lookups skip "AlbumArt*" (often tiny Windows Media thumbnails).
+    for (const pattern of namedOnly ? COVER_NAME_PRIORITY.slice(0, 3) : COVER_NAME_PRIORITY) {
       const hit = imgs.find((f) => pattern.test(path.parse(f).name));
       if (hit) return path.join(d, hit);
     }
+    if (namedOnly) return null;
     // Avoid obvious non-front images when falling back.
     const fallback =
       imgs.find((f) => !/back|inlay|cd|disc|tray|booklet/i.test(f)) || imgs[0];
@@ -376,8 +378,22 @@ async function readTrack(
   const { common, format } = meta;
   const folder = path.dirname(file.filePath);
 
-  let artPath: string | null = null;
-  const cover = common.picture?.length ? selectCover(common.picture) : null;
+  // A cover/folder/front image in the album folder wins over embedded art:
+  // it's what the user (or the importer, on their behalf) chose.
+  if (!folderArtCache.has(`named:${folder}`)) {
+    const named = pickFolderImage(folder, imagesByDir, true);
+    folderArtCache.set(
+      `named:${folder}`,
+      named
+        ? saveFolderArt(named).catch((err) => {
+            console.error(`Error saving folder art ${named}:`, err);
+            return null;
+          })
+        : Promise.resolve(null),
+    );
+  }
+  let artPath: string | null = await folderArtCache.get(`named:${folder}`)!;
+  const cover = !artPath && common.picture?.length ? selectCover(common.picture) : null;
   if (cover?.data) {
     try {
       artPath = await saveEmbeddedArt(cover.data, cover.format);

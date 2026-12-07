@@ -10,6 +10,7 @@ import { app } from "electron";
 import fs from "fs";
 import path from "path";
 import { parseFile } from "music-metadata";
+import crypto from "crypto";
 
 const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"]);
 const AUDIO_EXTS = new Set([".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".aiff", ".aif", ".alac", ".wv", ".ape"]);
@@ -122,33 +123,101 @@ export const findReleaseGroups = async (artist: string, album: string): Promise<
   return [];
 };
 
+const RELEASE_GROUP_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type CoverImage = { data: Buffer; ext: string };
+
+/** Front cover of a MusicBrainz release group from Cover Art Archive. */
+export const downloadReleaseGroupCover = async (releaseGroup: string): Promise<CoverImage | null> => {
+  if (!RELEASE_GROUP_ID.test(releaseGroup)) throw new Error("Invalid release group id");
+  for (const size of ["1200", ""]) {
+    const url = `https://coverartarchive.org/release-group/${releaseGroup}/front${size ? `-${size}` : ""}`;
+    try {
+      const res = await fetch(url, {
+        redirect: "follow",
+        headers: { "User-Agent": musicBrainzUserAgent() },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) continue;
+      const type = res.headers.get("content-type") || "";
+      if (!type.startsWith("image/")) continue;
+      const data = Buffer.from(await res.arrayBuffer());
+      if (data.length < 1024) continue;
+      return { data, ext: type.includes("png") ? "png" : "jpg" };
+    } catch {
+      // try the next size
+    }
+  }
+  return null;
+};
+
 /** Download the front cover image for an album. */
 export const fetchAlbumCover = async (
   artist: string,
   album: string,
-): Promise<{ data: Buffer; ext: string; releaseGroup: string } | null> => {
+): Promise<(CoverImage & { releaseGroup: string }) | null> => {
   if (!artist || !album || /^unknown (artist|album)$/i.test(artist) || /^unknown album$/i.test(album)) return null;
   for (const { id } of await findReleaseGroups(artist, album)) {
-    for (const size of ["1200", ""]) {
-      const url = `https://coverartarchive.org/release-group/${id}/front${size ? `-${size}` : ""}`;
-      try {
-        const res = await fetch(url, {
-          redirect: "follow",
-          headers: { "User-Agent": musicBrainzUserAgent() },
-          signal: AbortSignal.timeout(30000),
-        });
-        if (!res.ok) continue;
-        const type = res.headers.get("content-type") || "";
-        if (!type.startsWith("image/")) continue;
-        const data = Buffer.from(await res.arrayBuffer());
-        if (data.length < 1024) continue;
-        return { data, ext: type.includes("png") ? "png" : "jpg", releaseGroup: id };
-      } catch {
-        // try the next size / release group
-      }
-    }
+    const cover = await downloadReleaseGroupCover(id);
+    if (cover) return { ...cover, releaseGroup: id };
   }
   return null;
+};
+
+export type CoverCandidate = {
+  releaseGroup: string;
+  title: string;
+  artist: string;
+  year: string | null;
+  type: string | null;
+  thumbnail: string;
+};
+
+/**
+ * Release groups on MusicBrainz that might be this album and have a front
+ * cover on Cover Art Archive, for the user to choose from. Looser than
+ * findReleaseGroups: the user decides which one is right.
+ */
+export const searchCoverCandidates = async (artist: string, album: string): Promise<CoverCandidate[]> => {
+  const titles = [...new Set([album, bareTitle(album)].filter(Boolean))];
+  const seen = new Map<string, any>();
+  for (const title of titles) {
+    const query = artist ? `releasegroup:${quote(title)} AND artist:${quote(artist)}` : `releasegroup:${quote(title)}`;
+    const res = await musicBrainzFetch(
+      `https://musicbrainz.org/ws/2/release-group?fmt=json&limit=8&query=${encodeURIComponent(query)}`,
+    );
+    if (!res.ok) throw new Error(`MusicBrainz returned ${res.status}`);
+    const data: any = await res.json();
+    for (const rg of data["release-groups"] || []) if ((rg.score ?? 0) >= 60 && !seen.has(rg.id)) seen.set(rg.id, rg);
+    if (seen.size >= 4) break;
+  }
+
+  const checked = await Promise.all(
+    [...seen.values()].slice(0, 8).map(async (rg: any): Promise<CoverCandidate | null> => {
+      try {
+        const res = await fetch(`https://coverartarchive.org/release-group/${rg.id}`, {
+          headers: { "User-Agent": musicBrainzUserAgent(), Accept: "application/json" },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) return null; // no art for this release group
+        const art: any = await res.json();
+        const front = (art.images || []).find((i: any) => i.front) || art.images?.[0];
+        const thumbnail = front?.thumbnails?.["500"] || front?.thumbnails?.large || front?.thumbnails?.["250"] || front?.image;
+        if (!thumbnail || !/^https:\/\//.test(thumbnail.replace(/^http:/, "https:"))) return null;
+        return {
+          releaseGroup: rg.id,
+          title: rg.title,
+          artist: (rg["artist-credit"] || []).map((c: any) => `${c.name ?? c.artist?.name ?? ""}${c.joinphrase ?? ""}`).join(""),
+          year: rg["first-release-date"]?.slice(0, 4) || null,
+          type: [rg["primary-type"], ...(rg["secondary-types"] || [])].filter(Boolean).join(" + ") || null,
+          thumbnail: thumbnail.replace(/^http:/, "https:"),
+        };
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return checked.filter((c): c is CoverCandidate => !!c);
 };
 
 /* ------------------------------------------------------------------------ */
@@ -222,4 +291,72 @@ export const fillMissingCovers = async (
     onProgress?.(++done, albums.length);
   }
   return results;
+};
+
+/* ------------------------------------------------------------------------ */
+/* Saving a chosen cover                                                     */
+/* ------------------------------------------------------------------------ */
+
+const COVER_FILE = /^(cover|folder|front)$/i;
+
+/**
+ * Save `image` as cover.<ext> in an album folder. Existing cover/folder/front
+ * images are moved to the Trash first, so the new one is the folder's cover.
+ */
+export const saveAlbumCover = async (folder: string, image: CoverImage) => {
+  const { shell } = await import("electron");
+  for (const n of await fs.promises.readdir(folder)) {
+    if (IMAGE_EXTS.has(path.extname(n).toLowerCase()) && COVER_FILE.test(path.parse(n).name)) {
+      await shell.trashItem(path.join(folder, n));
+    }
+  }
+  const file = path.join(folder, `cover.${image.ext}`);
+  await fs.promises.writeFile(file, image.data);
+  return file;
+};
+
+const MAX_COVER_BYTES = 30 * 1024 * 1024;
+
+/** Read an image file the user picked. */
+export const readImageFile = async (file: string): Promise<CoverImage> => {
+  const ext = path.extname(file).toLowerCase().replace(".jpeg", ".jpg").slice(1);
+  if (!IMAGE_EXTS.has(`.${ext}`) && ext !== "jpg") throw new Error("Not an image file");
+  const stat = await fs.promises.stat(file);
+  if (stat.size > MAX_COVER_BYTES) throw new Error("Image is larger than 30 MB");
+  return { data: await fs.promises.readFile(file), ext };
+};
+
+export const imageDataUrl = (image: CoverImage) =>
+  `data:image/${image.ext === "jpg" ? "jpeg" : image.ext};base64,${image.data.toString("base64")}`;
+
+/** A cover choice made in the UI. Files must have come through the file picker. */
+export type CoverChoice =
+  | { kind: "auto" }
+  | { kind: "none" }
+  | { kind: "file"; token: string }
+  | { kind: "musicbrainz"; releaseGroup: string };
+
+const pickedFiles = new Map<string, string>(); // token -> path
+
+/** Remember a file the user picked in the native dialog; returns a token for it. */
+export const rememberPickedFile = (file: string) => {
+  const token = crypto.randomUUID();
+  pickedFiles.set(token, file);
+  return token;
+};
+
+/** The image a choice refers to, or null for auto/none. */
+export const resolveCoverChoice = async (choice: CoverChoice | undefined): Promise<CoverImage | null> => {
+  if (!choice) return null;
+  if (choice.kind === "file") {
+    const file = pickedFiles.get(choice.token);
+    if (!file) throw new Error("Pick the image again");
+    return readImageFile(file);
+  }
+  if (choice.kind === "musicbrainz") {
+    const cover = await downloadReleaseGroupCover(choice.releaseGroup);
+    if (!cover) throw new Error("Cover Art Archive has no front cover for that release");
+    return cover;
+  }
+  return null;
 };
